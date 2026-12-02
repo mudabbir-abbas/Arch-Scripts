@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # thermal-toast: notify when the CPU package stays hot for too long.
 #
-# NEW IN THIS VERSION (2.0.1):
+# NEW IN THIS VERSION (2.1.0):
+#   - An event log records hot/cooled periods (with peak temperature), alerts,
+#     reloads and errors in ~/.local/state/thermal-toast/events.log. It keeps the
+#     last 500 lines, and nothing is written on every poll. Show it with
+#     "thermal-toast events [-f]".
+#
+# PREVIOUS VERSION (2.0.1):
 #   - Fixed low thresholds so the hot-period timer resets after the CPU cools.
 #   - Installation now stops on daemon-reload or enable failures instead of
 #     reporting success when the service is not enabled correctly.
@@ -21,13 +27,17 @@
 #     so an existing autostart line keeps working.
 #   - The start line is also printed when not on a terminal, so the journal shows the
 #     settings in use.
-VERSION="2.0.1"
+VERSION="2.1.0"
 NAME="thermal-toast"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 CONF_DIR="$CFG_HOME/$NAME"
 CONF_FILE="$CONF_DIR/config"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+EVENT_DIR="$STATE_HOME/$NAME"
+EVENT_LOG="$EVENT_DIR/events.log"
+EVENT_LOG_MAX=500
 UNIT="$NAME.service"
 UNIT_DIR="$CFG_HOME/systemd/user"
 UNIT_FILE="$UNIT_DIR/$UNIT"
@@ -64,7 +74,8 @@ Commands:
                        you give only options, or run without a terminal
   install              Create the user service, enable it (starts at login) and start it.
                        Options given here are saved in the settings file
-  uninstall [--purge]  Stop and remove the service (--purge also deletes the settings)
+  uninstall [--purge]  Stop and remove the service (--purge also deletes the settings
+                       and the event log)
   start | stop | restart
   enable | disable     Start the service at login, or not
   reload               Re-read the settings file in the running service (no restart)
@@ -73,6 +84,7 @@ Commands:
   config set NAME VAL  Change a setting (threshold, sustain, cooldown, interval);
                        reloads the running service
   log [-f]             Show the service log (-f = follow)
+  events [-f]          Show the event log: hot/cooled, alerts, errors (-f = follow)
   test                 Send a test notification and exit (same as --test)
 
 Options:
@@ -86,6 +98,7 @@ Options:
 
 All values are whole numbers (threshold and interval at least 1).
 Settings file: $CONF_FILE
+Event log: $EVENT_LOG
 Environment overrides: THERMAL_TOAST_{THRESHOLD,SUSTAIN,COOLDOWN,INTERVAL}
 EOF
 }
@@ -212,6 +225,22 @@ need_notify() {
     command -v notify-send >/dev/null || die "notify-send not found (install libnotify)"
 }
 
+# ---------- event log ----------
+
+# Append one notable event. The log is bounded, and a failure to write it never
+# stops the watcher (the journal still has the startup line).
+log_event() {
+    [[ -d $EVENT_DIR ]] || mkdir -p "$EVENT_DIR" 2>/dev/null || return 0
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$EVENT_LOG" 2>/dev/null || return 0
+    local n
+    n=$(wc -l <"$EVENT_LOG" 2>/dev/null) || return 0
+    if (( n > EVENT_LOG_MAX )); then
+        tail -n "$EVENT_LOG_MAX" "$EVENT_LOG" >"$EVENT_LOG.tmp" 2>/dev/null \
+            && mv -f -- "$EVENT_LOG.tmp" "$EVENT_LOG" 2>/dev/null \
+            || rm -f -- "$EVENT_LOG.tmp"
+    fi
+}
+
 # ---------- the watcher ----------
 
 # wait one polling interval; a reload signal ends the wait early
@@ -224,37 +253,57 @@ nap() {
 
 cmd_run() {
     need_notify
-    local sensor raw temp now hot_since=-1 last_alert=-999999
-    sensor="$(find_sensor)" || die "No CPU temperature sensor found"
+    local sensor raw temp now hot_since=-1 last_alert=-999999 hot_peak=0 procs
+    sensor="$(find_sensor)" || { log_event "error: no CPU temperature sensor found"; die "No CPU temperature sensor found"; }
     load_config
 
     trap 'RELOAD=1' HUP
     trap 'exit 0' INT TERM
-    trap '[[ -n $SLEEP_PID ]] && kill "$SLEEP_PID" 2>/dev/null' EXIT
+    trap '[[ -n $SLEEP_PID ]] && kill "$SLEEP_PID" 2>/dev/null; log_event "stop: watcher exited"' EXIT
 
     echo "$NAME v$VERSION: watching CPU temperature (alert above ${THRESHOLD}°C for ${SUSTAIN}s, check every ${INTERVAL}s)."
     if [[ -t 1 ]]; then echo "Ctrl+C to stop."; fi
+    log_event "start: sensor=$sensor threshold=${THRESHOLD}°C sustain=${SUSTAIN}s cooldown=${COOLDOWN}s interval=${INTERVAL}s"
 
     while true; do
         if (( RELOAD )); then
             RELOAD=0
             load_config
             echo "$NAME: settings reloaded (alert above ${THRESHOLD}°C for ${SUSTAIN}s, check every ${INTERVAL}s)."
+            log_event "reload: threshold=${THRESHOLD}°C sustain=${SUSTAIN}s cooldown=${COOLDOWN}s interval=${INTERVAL}s"
         fi
-        raw="$(cat "$sensor" 2>/dev/null)" || die "Cannot read CPU temperature sensor: $sensor"
+        raw="$(cat "$sensor" 2>/dev/null)"
+        if [[ ! $raw =~ ^[0-9]+$ ]]; then
+            log_event "error: cannot read CPU temperature sensor: $sensor"
+            die "Cannot read CPU temperature sensor: $sensor"
+        fi
         temp=$(( raw / 1000 ))
         now=$SECONDS
 
         if (( temp >= THRESHOLD )); then
-            (( hot_since < 0 )) && hot_since=$now
+            if (( hot_since < 0 )); then
+                hot_since=$now
+                hot_peak=$temp
+                log_event "hot: ${temp}°C reached threshold ${THRESHOLD}°C"
+            elif (( temp > hot_peak )); then
+                hot_peak=$temp
+            fi
             if (( now - hot_since >= SUSTAIN && now - last_alert >= COOLDOWN )); then
-                toast "CPU running hot: ${temp}°C" \
+                procs="$(top_procs)"
+                if toast "CPU running hot: ${temp}°C" \
                       "Above ${THRESHOLD}°C for $(( now - hot_since ))s. Top processes:
-$(top_procs)"
+$procs"; then
+                    log_event "alert: ${temp}°C (peak ${hot_peak}°C) after $(( now - hot_since ))s above ${THRESHOLD}°C; top: ${procs//$'\n'/; }"
+                else
+                    log_event "error: alert notification failed (notify-send), CPU ${temp}°C"
+                fi
                 last_alert=$now
             fi
         elif (( temp < THRESHOLD - HYSTERESIS || (THRESHOLD <= HYSTERESIS && temp < THRESHOLD) )); then
-            hot_since=-1
+            if (( hot_since >= 0 )); then
+                log_event "cooled: ${temp}°C; hot period ended after $(( now - hot_since ))s (peak ${hot_peak}°C)"
+                hot_since=-1
+            fi
         fi
 
         nap
@@ -330,6 +379,7 @@ cmd_uninstall() {
     fi
     if (( PURGE )); then
         rm -rf -- "$CONF_DIR"; echo "Settings deleted."
+        if [[ -d $EVENT_DIR ]]; then rm -rf -- "$EVENT_DIR"; echo "Event log deleted."; fi
     elif [[ -d $CONF_DIR ]]; then
         echo "Your settings were kept in $CONF_DIR (--purge deletes them)."
     fi
@@ -389,6 +439,15 @@ cmd_log() {
     else journalctl --user -u "$UNIT" -n 40 --no-pager; fi
 }
 
+cmd_events() {
+    if [[ ! -f $EVENT_LOG ]]; then
+        echo "No events logged yet ($EVENT_LOG)."
+        return 0
+    fi
+    if (( FOLLOW )); then tail -n 40 -f "$EVENT_LOG"
+    else tail -n 40 "$EVENT_LOG"; fi
+}
+
 # ---------- menu ----------
 
 # one menu action in its own subshell: an error inside it ends only that action
@@ -416,11 +475,12 @@ menu() {
         echo "$NAME v$VERSION  ($(state_line))"
         cat <<'EOF'
   1) Status                  7) Change a setting
-  2) Install the service     8) Show the log
-  3) Start                   9) Send a test notification
-  4) Stop                   10) Watch here in this terminal
-  5) Restart                11) Uninstall the service
-  6) Reload settings         q) Quit
+  2) Install the service     8) Show the service log
+  3) Start                   9) Show the event log
+  4) Stop                   10) Send a test notification
+  5) Restart                11) Watch here in this terminal
+  6) Reload settings        12) Uninstall the service
+                             q) Quit
 EOF
         read -r -p "Choose: " c || break
         echo
@@ -433,9 +493,10 @@ EOF
             6)  run_item cmd_reload ;;
             7)  run_item menu_setting ;;
             8)  run_item cmd_log ;;
-            9)  run_item cmd_test ;;
-            10) menu_watch ;;
-            11) run_item cmd_uninstall ;;
+            9)  run_item cmd_events ;;
+            10) run_item cmd_test ;;
+            11) menu_watch ;;
+            12) run_item cmd_uninstall ;;
             q|Q|"") break ;;
             *)  warn "unknown choice" ;;
         esac
@@ -483,6 +544,7 @@ case "$CMD" in
     status)                           cmd_status ;;
     config)                           cmd_config ;;
     log)                              cmd_log ;;
+    events)                           cmd_events ;;
     menu)                             menu ;;
     help)                             usage ;;
     *)  echo "Unknown command: $CMD" >&2; usage >&2; exit 1 ;;

@@ -47,7 +47,7 @@ Provided as-is. I'm not promising support, fixes, or that anything will keep wor
 | [`fbackup`](#fbackup) | Pack chosen files/folders into one archive and restore them to their original locations | Any Linux with GNU tar | Yes (writes/restores files) |
 | [`stage`](#stage) | Save Niri window layouts as one-key profiles and restore them | **Niri only** | Yes (edits Niri config) |
 | [`syscheck`](#syscheck) | Read-only health report for Arch + Niri + DMS | **Arch, tuned to my laptop** | No (read-only) |
-| [`thermal-toast`](#thermal-toast) | Desktop notification when the CPU stays hot too long; can install itself as a user service | Intel `coretemp` machines | Only if you run `install` (user service + settings file) |
+| [`thermal-toast`](#thermal-toast) | Desktop notification when the CPU stays hot too long; can install itself as a user service and keeps a small event log | Intel `coretemp` machines | Only if you `install`, `config set`, or watch (service, settings, event log) |
 
 ---
  
@@ -122,11 +122,12 @@ A tiny watcher that sends a desktop notification when the CPU package stays abov
 - Defaults: alert above 90 °C for 60 s, 10-minute cooldown, checks every 5 s.
 - Settings come from, in priority order: option, `THERMAL_TOAST_*` variable, settings file (`~/.config/thermal-toast/config`), default.
 - The notification lists the top CPU-using processes.
-- **Service commands:** `install`, `uninstall [--purge]`, `start`, `stop`, `restart`, `enable`, `disable`, `reload`, `status`, `log [-f]`, `config set NAME VALUE` (reloads a running service), `test`, and `run` to watch in the terminal.
+- **Event log:** hot/cooled periods (with peak temperature), alerts (with the top processes), reloads and errors go to `~/.local/state/thermal-toast/events.log`. Only notable events are written, never one line per poll, and the file keeps the last 500 lines. `events [-f]` shows or follows it.
+- **Service commands:** `install`, `uninstall [--purge]`, `start`, `stop`, `restart`, `enable`, `disable`, `reload`, `status`, `log [-f]`, `events [-f]`, `config set NAME VALUE` (reloads a running service), `test`, and `run` to watch in the terminal.
 - With no arguments on a terminal it opens a menu. Without a terminal, or with only options, it watches (so an old autostart line keeps working).
 
 **Needs:** `notify-send` (`libnotify`), an Intel `coretemp` (or `x86_pkg_temp`) sensor, and a systemd user session for the service commands.
-**Writes to (only after `install` / `config set`):** `~/.config/systemd/user/thermal-toast.service`, `~/.config/thermal-toast/`.
+**Writes to (only after `install` / `config set` / watching):** `~/.config/systemd/user/thermal-toast.service`, `~/.config/thermal-toast/`, `~/.local/state/thermal-toast/`.
 
 ---
 
