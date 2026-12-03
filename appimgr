@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mudabbir Abbas
 #
-# NEW IN THIS VERSION (4.0.2):
-#   - Fix: the cursor is now hidden from the start of the update check too, not only during
-#     the downloads, so it no longer flickers while the "Checking N app(s)" bar fills. It is
-#     shown again as soon as the checks finish (and on Ctrl+C or any error, as before).
-#   - The 4.0.1 entry is replaced by this one.
-VERSION="4.0.2"
-#
-set -euo pipefail
+# appimgr - integrate AppImages into your application launcher.
+VERSION="1.0.0"
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPS_DIR="${APPIMGR_DIR:-$DATA_HOME/AppImages}"
@@ -18,10 +14,10 @@ DESKTOP_DIR="$DATA_HOME/applications"
 
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null) || SELF=$0
 
-if [[ -t 1 ]]; then
-  C_BL=$'\e[1;34m'; C_G=$'\e[32m'; C_R=$'\e[31m'; C_D=$'\e[2m'; C_N=$'\e[0m'
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+  C_BL=$'\e[1;34m'; C_G=$'\e[32m'; C_R=$'\e[31m'; C_N=$'\e[0m'
 else
-  C_BL=""; C_G=""; C_R=""; C_D=""; C_N=""
+  C_BL=""; C_G=""; C_R=""; C_N=""
 fi
 
 QUIET=0        # 1 while updating: hides the per-app chatter of 'add'
@@ -48,10 +44,6 @@ cleanup() {
   if [[ -n $SCRATCH ]]; then rm -rf -- "$SCRATCH"; fi
   if [[ -n $BATCH_DIR ]]; then rm -rf -- "$BATCH_DIR"; fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 # Scratch folder on disk, inside the AppImage folder: /tmp is often RAM, and a full
 # extraction of a big AppImage can be hundreds of MB. Removed by cleanup().
 mk_tmp() { mkdir -p "$APPS_DIR" && mktemp -d "$APPS_DIR/.appimgr-tmp.XXXXXX"; }
@@ -83,7 +75,11 @@ Usage:
                                            Remove one or more apps; the AppImages go to the Trash
                                            (-y = no prompt, --purge = delete permanently,
                                            --purge-data = also remove their leftover data)
-  appimgr version | --version
+  appimgr version | -v | --version
+
+Help:
+  appimgr help [command]                   Help for one command (or this overview)
+  appimgr <command> --help                 Same as 'appimgr help <command>'
 
 Several apps at once:
   appimgr update obsidian zen brave        only these three
@@ -182,7 +178,209 @@ Only GitHub releases and direct URLs are supported.
 EOF
 }
 
-need_cmd() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required for this (install: sudo pacman -S ${2:-$1})"; }
+# 0 when -h/--help appears before a -- separator.
+has_help_flag() {
+  local a
+  for a in "$@"; do
+    [[ $a == -- ]] && return 1
+    [[ $a == -h || $a == --help ]] && return 0
+  done
+  return 1
+}
+
+help_command() { # [command]
+  case ${1:-} in
+    add|install)
+      cat <<'EOF'
+appimgr add - integrate AppImages from files or links
+
+Usage:
+  appimgr add <file.AppImage|link>... [options]
+  appimgr add --repo OWNER/REPO [--asset PATTERN] [--tag TAG] [options]
+  appimgr install ...                      Alias for add
+
+Options:
+  -n, --name NAME       Override the display name
+  -a, --args ARGS       Extra arguments for the desktop entry Exec line
+  -i, --icon FILE       PNG/SVG icon (remembered across updates)
+      --repo OWNER/REPO Take the AppImage from this GitHub project's release
+      --asset PATTERN   Asset name, version replaced by * (default: matching CPU)
+      --tag TAG         Release tag (default: latest non-prerelease)
+      --no-fuse         Force extract-and-run mode
+      --no-move         Keep the source file (default: delete it after success)
+      --portable        Keep app data next to the AppImage
+      --no-source       Never save or suggest an update source
+  -h, --help            Show this help
+
+Examples:
+  appimgr add ~/Downloads/Obsidian-1.5.3.AppImage
+  appimgr add https://example.com/Foo-1.2.3-x86_64.AppImage
+  appimgr add --repo obsidianmd/obsidian-releases --asset 'Obsidian-*-x86_64.AppImage'
+  appimgr add ~/Downloads/a.AppImage ~/Downloads/b.AppImage
+EOF
+      ;;
+    update)
+      cat <<'EOF'
+appimgr update - check for and install updates
+
+Usage:
+  appimgr update [<slug>...] [--check] [-y] [-j N]
+  appimgr update <slug> <file.AppImage> [options]
+
+With no names, every app that has an update source is checked in parallel,
+the available updates are listed, and you are asked once before installing.
+
+Options:
+      --check           Only check for updates, install nothing
+  -y, --yes             Do not ask before installing
+  -j, --jobs N          Parallel checks/downloads (default 4, max 16)
+  -h, --help            Show this help
+
+Examples:
+  appimgr update
+  appimgr update --check
+  appimgr update obsidian zen brave
+  appimgr update obsidian ./Obsidian-1.6.AppImage
+EOF
+      ;;
+    rollback)
+      cat <<'EOF'
+appimgr rollback - swap an app back to the previous version
+
+Usage:
+  appimgr rollback <slug>
+
+update keeps one previous version per app, so the last swap can be undone.
+Run 'appimgr list -l' to see the integrated slugs.
+
+Options:
+  -h, --help            Show this help
+EOF
+      ;;
+    icon)
+      cat <<'EOF'
+appimgr icon - show or change an app icon
+
+Usage:
+  appimgr icon <slug>
+  appimgr icon <slug> <file>
+  appimgr icon <slug> --reset
+
+The icon is remembered across updates. PNG and SVG are supported.
+
+Options:
+      --reset           Go back to the icon from the AppImage
+  -h, --help            Show this help
+EOF
+      ;;
+    source)
+      source_help
+      ;;
+    portable)
+      cat <<'EOF'
+appimgr portable - keep an app's data next to the AppImage
+
+Usage:
+  appimgr portable <slug>
+  appimgr portable <slug> on|off|status
+
+With no action, shows whether portable mode is on. All of the app's data is
+kept in <slug>.AppImage.home next to the AppImage instead of in your home.
+Existing settings are not moved, and the app no longer sees your real home.
+
+Options:
+  -h, --help            Show this help
+EOF
+      ;;
+    run)
+      cat <<'EOF'
+appimgr run - launch an integrated app from the terminal
+
+Usage:
+  appimgr run <slug> [-d] [args...]
+
+Options:
+  -d                    Detach and return immediately
+  -h, --help            Show this help (before the slug)
+
+Arguments after <slug> are passed to the AppImage.
+
+Examples:
+  appimgr run obsidian
+  appimgr run obsidian -d
+  appimgr run obsidian --no-sandbox
+EOF
+      ;;
+    list|ls)
+      cat <<'EOF'
+appimgr list - list integrated AppImages
+
+Usage:
+  appimgr list [-l|--long]
+
+With no arguments, prints the slug, name and path of each app.
+
+Options:
+  -l, --long            Also show the desktop entry and update source
+  -h, --help            Show this help
+EOF
+      ;;
+    remove|rm)
+      cat <<'EOF'
+appimgr remove - remove integrated apps
+
+Usage:
+  appimgr remove <slug>... [-y] [--purge] [--purge-data]
+
+Options:
+  -y, --yes             Do not ask for confirmation
+      --purge           Delete permanently instead of moving to the Trash
+      --purge-data      Also search for and remove leftover settings and caches
+  -h, --help            Show this help
+
+Without --purge-data, remove offers to search for leftover data when run on
+a terminal. With -y, anything found by that search is kept.
+
+Examples:
+  appimgr remove obsidian
+  appimgr remove obsidian zen -y
+  appimgr remove obsidian --purge-data
+EOF
+      ;;
+    version)
+      cat <<'EOF'
+appimgr version - print the version
+
+Usage:
+  appimgr version
+  appimgr --version
+  appimgr -v
+EOF
+      ;;
+    help)
+      cat <<'EOF'
+appimgr help - show help
+
+Usage:
+  appimgr help [command]
+  appimgr <command> --help
+
+Examples:
+  appimgr help
+  appimgr help add
+  appimgr update --help
+EOF
+      ;;
+    ""|-h|--help)
+      usage
+      ;;
+    *)
+      die "no help for '$1' (try: appimgr --help)"
+      ;;
+  esac
+}
+
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required for this - install it with your package manager"; }
 
 confirm() { # <prompt> <default when not interactive: y|n>; Enter = yes
   local ans
@@ -213,7 +411,7 @@ set_jobs() { # <N>
 }
 
 # ~ instead of the home folder, for messages
-tilde() { local t='~'; printf '%s' "${1/#$HOME/$t}"; }
+tilde() { local t='~'; printf '%s' "${1/#"$HOME"/"$t"}"; }
 
 # Folder next to the AppImage that the AppImage runtime uses as $HOME when it exists.
 portable_dir() { printf '%s' "$APPS_DIR/$1.AppImage.home"; }
@@ -270,7 +468,7 @@ dl_draw() {
           tot[i]=$(awk '/^HTTP\//{ok=($2==200); next} ok && tolower($1)=="content-length:" {v=$2} END{gsub(/[^0-9]/,"",v); print v+0}' "${D_OUT[i]}.hdr" 2>/dev/null || echo 0)
         fi
         t=${tot[i]}
-        if [[ ${st[i]} == ok ]]; then t=$d; now_us; el=$(( ${t1[i]} - ${t0[i]} )); else now_us; el=$(( REPLY - ${t0[i]} )); fi
+        if [[ ${st[i]} == ok ]]; then t=$d; now_us; el=$(( t1[i] - t0[i] )); else now_us; el=$(( REPLY - t0[i] )); fi
         bar "$d" "$t" 20; b=$REPLY
         hsize "$d"; sp=$REPLY
         printf -v line ' %-20s %s  %9s' "$lab" "$b" "$sp"
@@ -294,7 +492,7 @@ dl_many() {
     if (( n + 3 <= rows )); then tty=1; fi
   fi
   for (( i = 0; i < n; i++ )); do
-    st[i]=wait; D_RC[i]=1; D_ETAG[i]=""; t0[i]=0; t1[i]=0; tot[i]=0
+    st[i]='wait'; D_RC[i]=1; D_ETAG[i]=""; t0[i]=0; t1[i]=0; tot[i]=0
     if [[ ${D_SIZE[i]:-} =~ ^[0-9]+$ ]]; then tot[i]=${D_SIZE[i]}; fi
   done
   if (( tty )); then for (( i = 0; i < n; i++ )); do echo; done; fi
@@ -779,7 +977,7 @@ G_REPO=""; G_TAG=""; G_FILE=""
 
 # Recognises GitHub release links. Sets G_REPO, G_TAG ('' = latest), G_FILE ('' = a page, not a file).
 gh_link_parse() { # <url>
-  local u=${1%%[?#]*} r1 r2 r3 r4
+  local u=${1%%[?#]*} r1 r2 r3
   r1='^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/releases/download/([^/]+)/([^/]+)$'
   r2='^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/releases/latest/download/([^/]+)$'
   r3='^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)(/releases(/latest|/tag/([^/]+))?)?/?$'
@@ -1343,6 +1541,9 @@ install_one() { # <slug> <canonical source> <downloaded file>
 
 # Update the given apps (no names = every integrated app): check everything first (in parallel),
 # list what is ready, ask ONCE, download everything together, then install one by one.
+# Each app is installed in a subshell that blanks the shared temp paths, so the subshell's
+# cleanup trap cannot delete the parent's files. ShellCheck cannot follow that intent.
+# shellcheck disable=SC2030,SC2031
 update_batch() { # <check_only 0|1> <yes 0|1> [slug ...]
   local check=$1 yes=$2 f slug i n k ok=0 rc running=0 done_n=0 reset_hm="" explicit=0 drawbar=0 pre e
   shift 2
@@ -1502,7 +1703,7 @@ update_batch() { # <check_only 0|1> <yes 0|1> [slug ...]
     set -e
     if (( rc == 0 )); then echo "${C_G}done${C_N}"; ok=$((ok + 1)); else echo "${C_R}FAILED${C_N}"; failed+=("$slug"); fi
     if [[ -s $SCRATCH/err ]]; then sed 's/^/      /' "$SCRATCH/err" >&2; fi
-    rm -rf -- "$BATCH_DIR/$i"
+    rm -rf -- "${BATCH_DIR:?}/$i"
   done
   rm -rf -- "$SCRATCH"; SCRATCH=""
   rm -rf -- "$BATCH_DIR"; BATCH_DIR=""
@@ -1596,6 +1797,7 @@ cmd_run() {
   [[ -n $slug ]] || { usage; exit 1; }
   shift
   if [[ ${1:-} == -d || ${1:-} == --detach ]]; then detach=1; shift; fi
+  [[ ${1:-} == -- ]] && shift
 
   local df="$DESKTOP_DIR/appimage-$slug.desktop" path line rest
   [[ -f $df ]] || die "not integrated: $slug (see: appimgr list)"
@@ -1607,7 +1809,7 @@ cmd_run() {
   line=$(grep -m1 '^Exec=' "$df" || true)
   if [[ $line == *APPIMAGE_EXTRACT_AND_RUN=1* ]]; then cmd=(env APPIMAGE_EXTRACT_AND_RUN=1); fi
   cmd+=("$path")
-  rest=${line#*\"$path\"}
+  rest=${line#*\""${path}"\"}
   if [[ $rest != "$line" ]]; then
     rest=${rest//%[UuFfDdNnickvm]/}      # drop desktop-entry field codes
     local extra=()
@@ -2243,25 +2445,65 @@ EOF
   done
 }
 
-init_token
+main() {
+  set -euo pipefail
 
-case "${1:-}" in
-  add|install)       shift; cmd_add "$@" ;;
-  update)            shift; cmd_update "$@" ;;
-  rollback)          shift; cmd_rollback "$@" ;;
-  icon)              shift; cmd_icon "$@" ;;
-  source)            shift; cmd_source "$@" ;;
-  portable)          shift; cmd_portable "$@" ;;
-  run)               shift; cmd_run "$@" ;;
-  remove|rm)         shift; cmd_remove "$@" ;;
-  list|ls)           shift; cmd_list "$@" ;;
-  version|-v|--version) echo "appimgr v$VERSION" ;;
-  "")
-    if [[ -t 0 && -t 1 ]]; then
-      cmd_menu
-    else
-      cmd_list; echo "(non-interactive: run 'appimgr --help' for all commands)"
-    fi ;;
-  -h|--help|help)    usage ;;
-  *)                 die "unknown command: $1 (try --help)" ;;
-esac
+  if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "appimgr: bash 4.4 or newer is required" >&2
+    exit 1
+  fi
+
+  init_token
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  case "${1:-}" in
+    add|install)
+      shift
+      if has_help_flag "$@"; then help_command add; else cmd_add "$@"; fi ;;
+    update)
+      shift
+      if has_help_flag "$@"; then help_command update; else cmd_update "$@"; fi ;;
+    rollback)
+      shift
+      if has_help_flag "$@"; then help_command rollback; else cmd_rollback "$@"; fi ;;
+    icon)
+      shift
+      if has_help_flag "$@"; then help_command icon; else cmd_icon "$@"; fi ;;
+    source)
+      shift
+      if has_help_flag "$@"; then help_command source; else cmd_source "$@"; fi ;;
+    portable)
+      shift
+      if has_help_flag "$@"; then help_command portable; else cmd_portable "$@"; fi ;;
+    run)
+      shift
+      # Arguments after the slug belong to the app, so only the first one
+      # can ask appimgr for help.
+      if [[ ${1:-} == -h || ${1:-} == --help ]]; then help_command run; else cmd_run "$@"; fi ;;
+    remove|rm)
+      shift
+      if has_help_flag "$@"; then help_command remove; else cmd_remove "$@"; fi ;;
+    list|ls)
+      shift
+      if has_help_flag "$@"; then help_command list; else cmd_list "$@"; fi ;;
+    version|-v|--version)
+      shift
+      if has_help_flag "$@"; then help_command version; else echo "appimgr v$VERSION"; fi ;;
+    "")
+      if [[ -t 0 && -t 1 ]]; then
+        cmd_menu
+      else
+        cmd_list; echo "(non-interactive: run 'appimgr --help' for all commands)"
+      fi ;;
+    -h|--help)         usage ;;
+    help)              shift; help_command "${1:-}" ;;
+    *)                 die "unknown command: $1 (try --help)" ;;
+  esac
+}
+
+# Allow sourcing for tests (functions only); run the CLI when executed directly.
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
